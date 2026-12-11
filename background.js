@@ -31,10 +31,97 @@ const MODEL_CONTENT_TYPE_HINTS = [
 const tabModels = new Map();
 // Per-tab full request log (capped).
 const tabRequests = new Map();
-// Map requestId -> tabId so onHeadersReceived/onCompleted can find their entry quickly.
-const requestIndex = new Map();
 
 const REQUEST_LOG_LIMIT = 600;
+const SESSION_KEYS = {
+  MODELS: 'tabModels',
+  REQUESTS: 'tabRequests'
+};
+
+let hydrated = false;
+let hydratePromise = null;
+let saveRequestsTimer = null;
+
+function serializeMap(map) {
+  const obj = {};
+  for (const [k, v] of map.entries()) {
+    obj[String(k)] = v;
+  }
+  return obj;
+}
+
+function hydrateFromObject(targetMap, obj) {
+  if (!obj || typeof obj !== 'object') return;
+  for (const [k, v] of Object.entries(obj)) {
+    const tabId = Number(k);
+    if (!Number.isFinite(tabId) || !Array.isArray(v)) continue;
+    targetMap.set(tabId, v);
+  }
+}
+
+function ensureHydrated() {
+  if (hydrated) return Promise.resolve();
+  if (hydratePromise) return hydratePromise;
+  hydratePromise = (async () => {
+    try {
+      if (chrome.storage?.session) {
+        const data = await chrome.storage.session.get([SESSION_KEYS.MODELS, SESSION_KEYS.REQUESTS]);
+        hydrateFromObject(tabModels, data[SESSION_KEYS.MODELS]);
+        hydrateFromObject(tabRequests, data[SESSION_KEYS.REQUESTS]);
+      }
+    } catch (e) {
+      console.warn('Failed to hydrate session state:', e);
+    } finally {
+      hydrated = true;
+    }
+  })();
+  return hydratePromise;
+}
+
+function withHydrated(fn) {
+  if (hydrated) return fn();
+  return ensureHydrated().then(fn);
+}
+
+function persistModels() {
+  if (!chrome.storage?.session) return;
+  chrome.storage.session.set({
+    [SESSION_KEYS.MODELS]: serializeMap(tabModels)
+  }).catch((e) => {
+    console.warn('Failed to persist tabModels:', e);
+  });
+}
+
+async function persistRequestsNow() {
+  if (!chrome.storage?.session) return;
+  try {
+    await chrome.storage.session.set({
+      [SESSION_KEYS.REQUESTS]: serializeMap(tabRequests)
+    });
+  } catch (e) {
+    // Fallback if session storage quota is approached.
+    try {
+      const compact = {};
+      for (const [k, v] of tabRequests.entries()) {
+        compact[String(k)] = v.slice(-150);
+      }
+      await chrome.storage.session.set({ [SESSION_KEYS.REQUESTS]: compact });
+    } catch (e2) {
+      console.warn('Failed to persist tabRequests:', e2);
+    }
+  }
+}
+
+function scheduleSaveRequests() {
+  if (!chrome.storage?.session) return;
+  if (saveRequestsTimer) clearTimeout(saveRequestsTimer);
+  saveRequestsTimer = setTimeout(() => {
+    saveRequestsTimer = null;
+    persistRequestsNow();
+  }, 250);
+}
+
+ensureHydrated();
 
 function getTabRequests(tabId) {
   if (!tabRequests.has(tabId)) tabRequests.set(tabId, []);
@@ -58,14 +145,40 @@ function extractExtension(url) {
   }
 }
 
-function detectFormat(url, contentType) {
+function parseDispositionFilename(contentDisposition) {
+  if (!contentDisposition) return null;
+  const starMatch = contentDisposition.match(/filename\*\s*=\s*(?:UTF-8''|utf-8'')?([^;\r\n]+)/i);
+  if (starMatch) {
+    try {
+      return decodeURIComponent(starMatch[1].trim().replace(/^["']|["']$/g, ''));
+    } catch (e) {
+      return starMatch[1].trim().replace(/^["']|["']$/g, '');
+    }
+  }
+  const plainMatch = contentDisposition.match(/filename\s*=\s*"([^"]+)"|filename\s*=\s*([^;\r\n]+)/i);
+  if (plainMatch) {
+    return (plainMatch[1] || plainMatch[2] || '').trim().replace(/^["']|["']$/g, '');
+  }
+  return null;
+}
+
+function detectFormat(url, contentType, contentDisposition) {
   const ext = extractExtension(url);
   if (ext && MODEL_EXTENSIONS.includes(ext)) return ext;
 
-  // Loose URL match (handles ?query suffixes and inline references).
+  // Check Content-Disposition filename (common on S3/R2/OSS presigned URLs).
+  const dispName = parseDispositionFilename(contentDisposition);
+  if (dispName) {
+    const dispExt = extractExtension(dispName);
+    if (dispExt && MODEL_EXTENSIONS.includes(dispExt)) return dispExt;
+  }
+
+  // Loose URL match (handles ?query suffixes, encoded params like response-content-disposition, etc.).
+  let decodedUrl = url;
+  try { decodedUrl = decodeURIComponent(url); } catch (e) { /* keep raw */ }
   for (const candidate of MODEL_EXTENSIONS) {
-    const re = new RegExp(`\\.${candidate}(?:[?#]|$)`, 'i');
-    if (re.test(url)) return candidate;
+    const re = new RegExp(`\\.${candidate}(?:[?&#"']|$)`, 'i');
+    if (re.test(url) || re.test(decodedUrl)) return candidate;
   }
 
   if (contentType) {
@@ -82,15 +195,21 @@ function detectFormat(url, contentType) {
   return null;
 }
 
-function classifyRequest(url, contentType, size) {
-  const format = detectFormat(url, contentType);
+function isBinaryContentType(contentType) {
+  const ct = (contentType || '').toLowerCase();
+  if (!ct) return true;
+  if (ct.includes('octet-stream') || ct.includes('binary')) return true;
+  return false;
+}
+
+function classifyRequest(url, contentType, size, contentDisposition) {
+  const format = detectFormat(url, contentType, contentDisposition);
   if (format) {
     return { isModel: true, format, confidence: 'high' };
   }
 
   // Soft heuristic — large binary payloads with model-ish URLs.
-  const ct = (contentType || '').toLowerCase();
-  const looksBinary = ct.includes('octet-stream') || ct.includes('binary') || ct === '';
+  const looksBinary = isBinaryContentType(contentType);
   const big = typeof size === 'number' && size > 50_000;
   if (looksBinary && big) {
     const u = url.toLowerCase();
@@ -102,16 +221,21 @@ function classifyRequest(url, contentType, size) {
   return { isModel: false };
 }
 
-function extractFilename(url, format) {
+function extractFilename(url, format, contentDisposition) {
   let base = 'model';
-  try {
-    const u = new URL(url);
-    const path = u.pathname;
-    let last = path.substring(path.lastIndexOf('/') + 1);
-    last = last.split('?')[0].split('#')[0];
-    if (last) base = last;
-  } catch (e) {
-    // ignore
+  const dispName = parseDispositionFilename(contentDisposition);
+  if (dispName) {
+    base = dispName;
+  } else {
+    try {
+      const u = new URL(url);
+      const path = u.pathname;
+      let last = path.substring(path.lastIndexOf('/') + 1);
+      last = last.split('?')[0].split('#')[0];
+      if (last) base = last;
+    } catch (e) {
+      // ignore
+    }
   }
 
   const hasKnownExt = MODEL_EXTENSIONS.some(ext => base.toLowerCase().endsWith('.' + ext));
@@ -301,9 +425,49 @@ function updateBadge(tabId) {
 
 function addModel(tabId, model) {
   const models = getTabModels(tabId);
-  if (models.some(m => m.url === model.url)) return;
+  if (models.some(m => m.url === model.url)) return false;
   models.push(model);
   updateBadge(tabId);
+  persistModels();
+  return true;
+}
+
+const probedUrls = new Set();
+
+async function probeAndPromoteIfModel(tabId, url, entry) {
+  if (!url || !url.startsWith('http') || probedUrls.has(url)) return;
+  if (probedUrls.size > 500) probedUrls.clear();
+  probedUrls.add(url);
+
+  const result = await identifyModelFormat(url);
+  if (result.confidence !== 'high' || !MODEL_EXTENSIONS.includes(result.format)) return;
+
+  await ensureHydrated();
+  if (entry) {
+    entry.flagged = true;
+    scheduleSaveRequests();
+  }
+  const models = tabModels.get(tabId) || [];
+  const existing = models.find(m => m.url === url);
+  if (existing) {
+    existing.format = result.format;
+    existing.filename = renameWithExtension(existing.filename, result.format);
+    existing.confidence = 'verified';
+    existing.detected = result;
+    persistModels();
+  } else {
+    addModel(tabId, {
+      url,
+      filename: extractFilename(url, result.format, entry?.contentDisposition),
+      format: result.format,
+      size: entry?.size ?? 'Unknown',
+      contentType: entry?.contentType ?? '',
+      confidence: 'verified',
+      detected: result,
+      source: 'network',
+      timestamp: Date.now()
+    });
+  }
 }
 
 // --- webRequest plumbing -----------------------------------------------------
@@ -311,20 +475,31 @@ function addModel(tabId, model) {
 chrome.webRequest.onBeforeRequest.addListener(
   (details) => {
     if (details.tabId < 0) return;
-    const reqs = getTabRequests(details.tabId);
-    reqs.push({
-      requestId: details.requestId,
-      url: details.url,
-      method: details.method,
-      type: details.type,
-      timestamp: details.timeStamp || Date.now(),
-      status: null,
-      contentType: null,
-      size: null,
-      flagged: false
+    const { tabId, requestId, url, method, type, frameId, timeStamp } = details;
+    withHydrated(() => {
+      // Reset per-tab state strictly at the start of a top-level document navigation,
+      // before any subresources of the new page are requested (avoids tabs.onUpdated race).
+      if (type === 'main_frame' && frameId === 0) {
+        tabModels.delete(tabId);
+        tabRequests.delete(tabId);
+        chrome.action.setBadgeText({ tabId, text: '' });
+        persistModels();
+      }
+      const reqs = getTabRequests(tabId);
+      reqs.push({
+        requestId,
+        url,
+        method,
+        type,
+        timestamp: timeStamp || Date.now(),
+        status: null,
+        contentType: null,
+        size: null,
+        flagged: false
+      });
+      if (reqs.length > REQUEST_LOG_LIMIT) reqs.shift();
+      scheduleSaveRequests();
     });
-    if (reqs.length > REQUEST_LOG_LIMIT) reqs.shift();
-    requestIndex.set(details.requestId, details.tabId);
   },
   { urls: ['<all_urls>'] }
 );
@@ -332,34 +507,52 @@ chrome.webRequest.onBeforeRequest.addListener(
 chrome.webRequest.onHeadersReceived.addListener(
   (details) => {
     if (details.tabId < 0) return;
-    const reqs = getTabRequests(details.tabId);
-    const entry = reqs.find(r => r.requestId === details.requestId);
-
-    const headers = details.responseHeaders || [];
+    const { tabId, requestId, url, method, type, statusCode, responseHeaders } = details;
+    const headers = responseHeaders || [];
     const contentType = headers.find(h => h.name.toLowerCase() === 'content-type')?.value || '';
     const contentLength = headers.find(h => h.name.toLowerCase() === 'content-length')?.value;
-    const size = contentLength ? parseInt(contentLength, 10) : null;
+    const contentDisposition = headers.find(h => h.name.toLowerCase() === 'content-disposition')?.value || '';
+    const parsedSize = contentLength ? parseInt(contentLength, 10) : null;
 
-    if (entry) {
-      entry.contentType = contentType;
-      entry.size = Number.isFinite(size) ? size : null;
-      entry.status = details.statusCode;
-    }
+    withHydrated(() => {
+      const reqs = getTabRequests(tabId);
+      const entry = reqs.find(r => r.requestId === requestId);
+      const size = Number.isFinite(parsedSize) ? parsedSize : null;
 
-    const verdict = classifyRequest(details.url, contentType, size);
-    if (verdict.isModel) {
-      if (entry) entry.flagged = true;
-      addModel(details.tabId, {
-        url: details.url,
-        filename: extractFilename(details.url, verdict.format),
-        format: verdict.format,
-        size: entry?.size ?? size ?? 'Unknown',
-        contentType,
-        confidence: verdict.confidence,
-        source: 'network',
-        timestamp: Date.now()
-      });
-    }
+      if (entry) {
+        entry.contentType = contentType;
+        entry.contentDisposition = contentDisposition;
+        entry.size = size;
+        entry.status = statusCode;
+        scheduleSaveRequests();
+      }
+
+      const verdict = classifyRequest(url, contentType, size, contentDisposition);
+      if (verdict.isModel) {
+        if (entry) {
+          entry.flagged = true;
+          scheduleSaveRequests();
+        }
+        addModel(tabId, {
+          url,
+          filename: extractFilename(url, verdict.format, contentDisposition),
+          format: verdict.format,
+          size: entry?.size ?? size ?? 'Unknown',
+          contentType,
+          confidence: verdict.confidence,
+          source: 'network',
+          timestamp: Date.now()
+        });
+      } else if (
+        method === 'GET' &&
+        statusCode >= 200 && statusCode < 300 &&
+        (type === 'xmlhttprequest' || type === 'other') &&
+        isBinaryContentType(contentType) &&
+        (size === null || size >= 10_000)
+      ) {
+        if (entry) entry.autoProbe = true;
+      }
+    });
   },
   { urls: ['<all_urls>'] },
   ['responseHeaders']
@@ -368,11 +561,20 @@ chrome.webRequest.onHeadersReceived.addListener(
 chrome.webRequest.onCompleted.addListener(
   (details) => {
     if (details.tabId < 0) return;
-    const reqs = tabRequests.get(details.tabId);
-    if (!reqs) return;
-    const entry = reqs.find(r => r.requestId === details.requestId);
-    if (entry) entry.status = details.statusCode;
-    requestIndex.delete(details.requestId);
+    const { tabId, requestId, url, statusCode } = details;
+    withHydrated(() => {
+      const reqs = tabRequests.get(tabId);
+      if (!reqs) return;
+      const entry = reqs.find(r => r.requestId === requestId);
+      if (entry) {
+        entry.status = statusCode;
+        scheduleSaveRequests();
+        if (entry.autoProbe && !entry.flagged && statusCode >= 200 && statusCode < 300) {
+          entry.autoProbe = false;
+          probeAndPromoteIfModel(tabId, url, entry);
+        }
+      }
+    });
   },
   { urls: ['<all_urls>'] }
 );
@@ -380,11 +582,16 @@ chrome.webRequest.onCompleted.addListener(
 chrome.webRequest.onErrorOccurred.addListener(
   (details) => {
     if (details.tabId < 0) return;
-    const reqs = tabRequests.get(details.tabId);
-    if (!reqs) return;
-    const entry = reqs.find(r => r.requestId === details.requestId);
-    if (entry) entry.status = -1;
-    requestIndex.delete(details.requestId);
+    const { tabId, requestId } = details;
+    withHydrated(() => {
+      const reqs = tabRequests.get(tabId);
+      if (!reqs) return;
+      const entry = reqs.find(r => r.requestId === requestId);
+      if (entry) {
+        entry.status = -1;
+        scheduleSaveRequests();
+      }
+    });
   },
   { urls: ['<all_urls>'] }
 );
@@ -392,77 +599,90 @@ chrome.webRequest.onErrorOccurred.addListener(
 // --- message handlers --------------------------------------------------------
 
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
-  const tabId = request.tabId ?? sender.tab?.id;
+  (async () => {
+    await ensureHydrated();
+    const tabId = request.tabId ?? sender.tab?.id;
 
-  if (request.action === 'getModels') {
-    sendResponse({ models: tabModels.get(tabId) || [] });
-    return true;
-  }
+    if (request.action === 'getModels') {
+      sendResponse({ models: tabModels.get(tabId) || [] });
+      return;
+    }
 
-  if (request.action === 'getRequests') {
-    sendResponse({ requests: tabRequests.get(tabId) || [] });
-    return true;
-  }
+    if (request.action === 'getRequests') {
+      sendResponse({ requests: tabRequests.get(tabId) || [] });
+      return;
+    }
 
-  if (request.action === 'clearModels') {
-    tabModels.delete(tabId);
-    updateBadge(tabId);
-    sendResponse({ success: true });
-    return true;
-  }
+    if (request.action === 'clearModels') {
+      tabModels.delete(tabId);
+      updateBadge(tabId);
+      persistModels();
+      sendResponse({ success: true });
+      return;
+    }
 
-  if (request.action === 'clearRequests') {
-    tabRequests.delete(tabId);
-    sendResponse({ success: true });
-    return true;
-  }
+    if (request.action === 'clearRequests') {
+      tabRequests.delete(tabId);
+      persistRequestsNow();
+      sendResponse({ success: true });
+      return;
+    }
 
-  if (request.action === 'downloadModel') {
-    chrome.downloads.download(
-      {
-        url: request.url,
-        filename: request.filename,
-        saveAs: true
-      },
-      (downloadId) => {
-        if (chrome.runtime.lastError) {
-          sendResponse({ success: false, error: chrome.runtime.lastError.message });
-        } else {
-          sendResponse({ success: true, downloadId });
+    if (request.action === 'downloadModel') {
+      chrome.downloads.download(
+        {
+          url: request.url,
+          filename: request.filename,
+          saveAs: true
+        },
+        (downloadId) => {
+          if (chrome.runtime.lastError) {
+            sendResponse({ success: false, error: chrome.runtime.lastError.message });
+          } else {
+            sendResponse({ success: true, downloadId });
+          }
         }
+      );
+      return;
+    }
+
+    if (request.action === 'flagAsModel') {
+      const reqs = tabRequests.get(tabId) || [];
+      const req = reqs.find(r => r.url === request.url);
+      const format = detectFormat(request.url, req?.contentType) || 'unknown';
+      addModel(tabId, {
+        url: request.url,
+        filename: extractFilename(request.url, format),
+        format,
+        size: req?.size ?? 'Unknown',
+        contentType: req?.contentType ?? '',
+        confidence: 'manual',
+        source: 'manual',
+        timestamp: Date.now()
+      });
+      if (req) {
+        req.flagged = true;
+        scheduleSaveRequests();
       }
-    );
-    return true;
-  }
+      sendResponse({ success: true });
+      return;
+    }
 
-  if (request.action === 'flagAsModel') {
-    const reqs = tabRequests.get(tabId) || [];
-    const req = reqs.find(r => r.url === request.url);
-    const format = detectFormat(request.url, req?.contentType) || 'unknown';
-    addModel(tabId, {
-      url: request.url,
-      filename: extractFilename(request.url, format),
-      format,
-      size: req?.size ?? 'Unknown',
-      contentType: req?.contentType ?? '',
-      confidence: 'manual',
-      source: 'manual',
-      timestamp: Date.now()
-    });
-    if (req) req.flagged = true;
-    sendResponse({ success: true });
-    return true;
-  }
-
-  if (request.action === 'identifyModel') {
-    (async () => {
+    if (request.action === 'identifyModel') {
       const result = await identifyModelFormat(request.url);
+
+      // If it's a raw .bin buffer, look for a sibling .gltf in this tab's log.
+      let siblingGltf = null;
+      if (result.format === 'bin') {
+        siblingGltf = findSiblingGltf(tabId, request.url);
+      }
 
       // Update the matching model entry — if we got a confident hit, rename it.
       const models = tabModels.get(tabId) || [];
       const model = models.find(m => m.url === request.url);
       if (model) {
         model.detected = result;
+        model.siblingGltf = siblingGltf;
         const goodFormat = result.format &&
           result.format !== 'unknown' &&
           result.format !== 'bin' &&
@@ -474,41 +694,49 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           model.filename = renameWithExtension(model.filename, result.format);
           model.confidence = 'verified';
         }
-      }
-
-      // If it's a raw .bin buffer, look for a sibling .gltf in this tab's log.
-      let siblingGltf = null;
-      if (result.format === 'bin') {
-        siblingGltf = findSiblingGltf(tabId, request.url);
+        persistModels();
       }
 
       sendResponse({ success: true, result, siblingGltf });
-    })();
-    return true; // async response
-  }
-
-  if (request.action === 'foundModels') {
-    const targetTab = sender.tab?.id;
-    if (targetTab === undefined) {
-      sendResponse({ success: false });
-      return true;
+      return;
     }
-    (request.models || []).forEach((url) => {
-      const format = detectFormat(url, null) || 'unknown';
-      addModel(targetTab, {
-        url,
-        filename: extractFilename(url, format),
-        format,
-        size: 'Unknown',
-        contentType: '',
-        confidence: 'dom',
-        source: 'dom',
-        timestamp: Date.now()
+
+    if (request.action === 'foundModels') {
+      const targetTab = sender.tab?.id;
+      if (targetTab === undefined) {
+        sendResponse({ success: false });
+        return;
+      }
+      (request.models || []).forEach((url) => {
+        const format = detectFormat(url, null) || 'unknown';
+        addModel(targetTab, {
+          url,
+          filename: extractFilename(url, format),
+          format,
+          size: 'Unknown',
+          contentType: '',
+          confidence: 'dom',
+          source: 'dom',
+          timestamp: Date.now()
+        });
       });
-    });
-    sendResponse({ success: true });
-    return true;
-  }
+      const candidates = (request.resourceCandidates || []).slice(0, 15);
+      candidates.forEach((url) => {
+        const reqs = tabRequests.get(targetTab) || [];
+        const entry = reqs.find(r => r.url === url);
+        if (!entry || !entry.flagged) {
+          probeAndPromoteIfModel(targetTab, url, entry || null);
+        }
+      });
+      sendResponse({ success: true });
+      return;
+    }
+
+    sendResponse({ success: false, error: 'Unknown action' });
+  })().catch((err) => {
+    console.error('Message handler error:', err);
+    try { sendResponse({ success: false, error: err?.message || 'Internal error' }); } catch (e) {}
+  });
 
   return true;
 });
@@ -516,15 +744,10 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 // --- tab lifecycle -----------------------------------------------------------
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  tabModels.delete(tabId);
-  tabRequests.delete(tabId);
-});
-
-chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
-  // Reset per-tab state on top-level navigation only.
-  if (changeInfo.status === 'loading' && changeInfo.url) {
+  withHydrated(() => {
     tabModels.delete(tabId);
     tabRequests.delete(tabId);
-    chrome.action.setBadgeText({ tabId, text: '' });
-  }
+    persistModels();
+    persistRequestsNow();
+  });
 });

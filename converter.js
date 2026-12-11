@@ -255,6 +255,21 @@
     for (let i = 0; i < numPoints * 3; i++) positions[i] = posArr.GetValue(i);
     draco.destroy(posArr);
 
+    let uvs = null;
+    const uvAttrId = ext.attributes.TEXCOORD_0;
+    if (uvAttrId !== undefined) {
+      const uvAttr = decoder.GetAttributeByUniqueId(mesh, uvAttrId);
+      if (uvAttr && uvAttr.num_components() === 2) {
+        const uvArr = new draco.DracoFloat32Array();
+        decoder.GetAttributeFloatForAllPoints(mesh, uvAttr, uvArr);
+        if (uvArr.size() === numPoints * 2) {
+          uvs = new Float32Array(numPoints * 2);
+          for (let i = 0; i < numPoints * 2; i++) uvs[i] = uvArr.GetValue(i);
+        }
+        draco.destroy(uvArr);
+      }
+    }
+
     const numFaces = mesh.num_faces();
     const indices = numPoints > 65535
       ? new Uint32Array(numFaces * 3)
@@ -271,7 +286,7 @@
     draco.destroy(buf);
     draco.destroy(decoder);
 
-    return { positions, indices };
+    return { positions, indices, uvs };
   }
 
   // ========================== triangle extraction ==========================
@@ -309,11 +324,12 @@
 
     async function walk(nodeIdx, parent) {
       const node = nodes[nodeIdx];
+      if (!node) return;
       const world = mul(parent, nodeMatrix(node));
 
       if (node.mesh !== undefined) {
         const mesh = meshes[node.mesh];
-        for (const prim of mesh.primitives) {
+        for (const prim of (mesh && mesh.primitives) || []) {
           const mode = prim.mode == null ? 4 : prim.mode;
           if (mode !== 4) continue; // only TRIANGLES
 
@@ -322,7 +338,7 @@
             const dec = await decodeDraco(prim, json, binBytes, meshoptCache);
             positions = dec.positions;
             indices = dec.indices;
-            // DRACO branch doesn't extract UVs (Tripo uses meshopt, not DRACO)
+            uvs = dec.uvs;
           } else {
             const posIdx = prim.attributes && prim.attributes.POSITION;
             if (posIdx === undefined) continue;
@@ -515,7 +531,7 @@
 
   // texture: { bytes, mimeType, extension } | null
   async function exportThreeMF(triangles, texture) {
-    const hasUVs = texture && triangles.length > 0 && triangles[0].uvA;
+    const hasUVs = Boolean(texture && triangles.some((t) => t.uvA && t.uvB && t.uvC));
 
     // Vertex dedup: key by (position) when no UVs, (position+uv) when textured.
     const map = new Map();
@@ -542,8 +558,15 @@
     const tris = new Array(triangles.length);
     for (let i = 0; i < triangles.length; i++) {
       const t = triangles[i];
-      if (hasUVs) tris[i] = [vidx(t.a, t.uvA), vidx(t.b, t.uvB), vidx(t.c, t.uvC)];
-      else tris[i] = [vidx(t.a), vidx(t.b), vidx(t.c)];
+      if (hasUVs) {
+        tris[i] = [
+          vidx(t.a, t.uvA || [0, 0]),
+          vidx(t.b, t.uvB || [0, 0]),
+          vidx(t.c, t.uvC || [0, 0])
+        ];
+      } else {
+        tris[i] = [vidx(t.a), vidx(t.b), vidx(t.c)];
+      }
     }
 
     const mNs = ' xmlns:m="http://schemas.microsoft.com/3dmanufacturing/material/2015/02"';
@@ -665,9 +688,17 @@
 
     if (!mimeType) {
       // Sniff from magic bytes.
-      if (bytes[0] === 0x89 && bytes[1] === 0x50) mimeType = 'image/png';
-      else if (bytes[0] === 0xFF && bytes[1] === 0xD8) mimeType = 'image/jpeg';
-      else mimeType = 'image/png';
+      if (bytes.length >= 4 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4E && bytes[3] === 0x47) {
+        mimeType = 'image/png';
+      } else if (bytes.length >= 2 && bytes[0] === 0xFF && bytes[1] === 0xD8) {
+        mimeType = 'image/jpeg';
+      } else {
+        return null; // unsupported/unrecognized texture format (e.g., KTX2/WebP)
+      }
+    }
+    if (mimeType === 'image/jpg') mimeType = 'image/jpeg';
+    if (mimeType !== 'image/png' && mimeType !== 'image/jpeg') {
+      return null; // 3MF texture2d only supports PNG and JPEG
     }
     const extension = mimeType === 'image/jpeg' ? 'jpg' : 'png';
     return { bytes: new Uint8Array(bytes), mimeType, extension };

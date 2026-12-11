@@ -16,7 +16,6 @@
     "webRequest",
     "downloads",
     "storage",
-    "activeTab",
     "tabs"
   ],
   "host_permissions": [

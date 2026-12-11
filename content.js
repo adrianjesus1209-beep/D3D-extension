@@ -22,14 +22,23 @@
     }
   }
 
+  const extPattern = new RegExp(`\\.(?:${EXTENSIONS.join('|')})(?:[?#]|$)`, 'i');
+  const ignoreResourceExt = /\.(?:js|mjs|cjs|css|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|otf|eot|wasm|mp3|mp4|webm|ogg|wav|vtt|map|json)(?:[?#]|$)/i;
+
   function looksLikeModel(value) {
     if (!value) return false;
-    const v = String(value).toLowerCase();
-    return EXTENSIONS.some(ext => v.includes('.' + ext));
+    const raw = String(value).trim();
+    if (extPattern.test(raw)) return true;
+    try {
+      return extPattern.test(decodeURIComponent(raw));
+    } catch (e) {
+      return false;
+    }
   }
 
   function searchForModels() {
     const found = new Set();
+    const resourceCandidates = new Set();
 
     // 1. Inline <script> blocks.
     document.querySelectorAll('script').forEach((script) => {
@@ -40,7 +49,8 @@
 
     // 2. Data-* attributes commonly used by 3D viewers.
     const dataAttrs = ['data-src', 'data-url', 'data-model', 'data-glb', 'data-gltf', 'data-asset', 'data-file', 'data-href'];
-    document.querySelectorAll('*').forEach((el) => {
+    const dataSelector = dataAttrs.map((attr) => `[${attr}]`).join(',');
+    document.querySelectorAll(dataSelector).forEach((el) => {
       for (const attr of dataAttrs) {
         const value = el.getAttribute(attr);
         if (looksLikeModel(value)) {
@@ -90,13 +100,41 @@
       // ignore — best effort
     }
 
-    if (found.size > 0) {
+    // 6. Resource Timing — captures requests already made before popup/rescan.
+    try {
+      const entries = performance.getEntriesByType('resource') || [];
+      for (const entry of entries) {
+        const url = entry.name;
+        if (!url || !url.startsWith('http')) continue;
+        if (looksLikeModel(url)) {
+          found.add(url);
+        } else if (
+          (entry.initiatorType === 'fetch' || entry.initiatorType === 'xmlhttprequest') &&
+          !ignoreResourceExt.test(url) &&
+          (entry.decodedBodySize > 20_000 || entry.transferSize > 20_000)
+        ) {
+          resourceCandidates.add(url);
+        }
+      }
+    } catch (e) {
+      // ignore
+    }
+
+    if (found.size > 0 || resourceCandidates.size > 0) {
       chrome.runtime.sendMessage({
         action: 'foundModels',
-        models: Array.from(found)
+        models: Array.from(found),
+        resourceCandidates: Array.from(resourceCandidates)
       });
     }
   }
+
+  chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+    if (request && request.action === 'rescan') {
+      searchForModels();
+      sendResponse({ ok: true });
+    }
+  });
 
   // Initial sweep + watch for late-loaded content.
   if (document.readyState === 'loading') {

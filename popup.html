@@ -116,6 +116,7 @@
     .badge.conf-low { background: #92400e; color: #fde68a; }
     .badge.conf-manual { background: #1f2937; color: #93c5fd; }
     .badge.conf-dom { background: #1f2937; color: #a7f3d0; }
+    .badge.conf-verified { background: #166534; color: #bbf7d0; }
 
     .model-url { font-size: 11px; color: #888; word-break: break-all; margin-bottom: 10px; line-height: 1.4; }
     .model-actions { display: flex; gap: 8px; }
@@ -337,7 +338,7 @@
     <div class="convert-options" id="convert-options">
       <span style="color:#aaa;font-weight:600;">Convert:</span>
       <label><input type="checkbox" id="opt-rotate" checked> Y-up → Z-up</label>
-      <label>Scale × <input type="number" id="opt-scale" value="100" min="0.001" step="any"></label>
+      <label>Scale × <input type="number" id="opt-scale" value="1000" min="0.001" step="any"></label>
       <label><input type="checkbox" id="opt-texture" checked> Texture (3MF)</label>
     </div>
     <div id="models-container"></div>

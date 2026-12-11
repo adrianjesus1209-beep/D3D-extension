@@ -8,6 +8,10 @@ chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
   if (tabs[0]) {
     currentTabId = tabs[0].id;
     refresh();
+    chrome.tabs.sendMessage(currentTabId, { action: 'rescan' }, () => {
+      if (chrome.runtime.lastError) return;
+      setTimeout(refresh, 250);
+    });
   }
 });
 
@@ -49,6 +53,7 @@ let cachedModels = [];
 let cachedRequests = [];
 
 function refresh() {
+  if (currentTabId === null) return;
   chrome.runtime.sendMessage({ action: 'getModels', tabId: currentTabId }, (resp) => {
     cachedModels = (resp && resp.models) || [];
     renderModels();
@@ -79,7 +84,7 @@ function renderModels() {
     text.className = 'empty-text';
     text.textContent = 'No 3D models detected yet.';
     text.appendChild(document.createElement('br'));
-    text.appendChild(document.createTextNode('Browse a page with 3D content, or open the Network tab to flag a request manually.'));
+    text.appendChild(document.createTextNode('Reload the page (F5) if the extension was just updated, or open the Network tab to flag & identify requests.'));
     empty.appendChild(icon);
     empty.appendChild(text);
     statusEl.appendChild(empty);
@@ -172,7 +177,7 @@ function renderModels() {
     item.appendChild(actions);
 
     if (model.detected) {
-      item.appendChild(renderIdentifyResult(model.detected, null));
+      item.appendChild(renderIdentifyResult(model.detected, model.siblingGltf || null));
     }
 
     list.appendChild(item);
@@ -465,7 +470,14 @@ function renderIdentifyResult(result, siblingGltf) {
     const link = document.createElement('a');
     link.textContent = 'flag + download it';
     link.addEventListener('click', () => {
-      chrome.runtime.sendMessage({ action: 'flagAsModel', tabId: currentTabId, url: siblingGltf }, () => refresh());
+      chrome.runtime.sendMessage({ action: 'flagAsModel', tabId: currentTabId, url: siblingGltf }, () => {
+        refresh();
+        chrome.runtime.sendMessage({
+          action: 'downloadModel',
+          url: siblingGltf,
+          filename: guessFilename(siblingGltf)
+        });
+      });
     });
     sib.appendChild(link);
     block.appendChild(sib);
